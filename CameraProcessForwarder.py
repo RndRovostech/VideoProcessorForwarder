@@ -1,23 +1,33 @@
+import ctypes
 import os
 import sys
+import threading
+
 import cv2
 import numpy as np
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QLineEdit, QComboBox, QPushButton, QGroupBox, QCheckBox)
-from PyQt5.QtCore import pyqtSignal, QObject, Qt
+from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QImage, QPixmap, QIcon
-import ctypes
-from utils import *
+
+from utils import DEFAULT_OUTPUT_FPS, FPS_CHOICES, RESOLUTIONS, get_app_dir, resource_path
 from VideoStreamHelper import VideoInputThread, VideoOutputThread
 from VideoProcessing import VideoProcessingThread
 from frame_queue import FrameQueue
 from hardware_profile import detect_hardware, describe_profile
 
-PREVIEW_FPS = 5.0          # GUI preview is throttled so it can never backlog the event loop
-DEFAULT_OUTPUT_FPS = 30
-
 APP_ICON = os.path.join("images", "AppIcon.ico")
 APP_ID = "Rovostech.VideoProcessorForwarder"   # see the taskbar note in __main__
+
+
+def load_app_icon():
+    """Return the application icon, or an empty QIcon if the file is missing."""
+    path = resource_path(APP_ICON)
+    if os.path.exists(path):
+        return QIcon(path)
+    # Not fatal -- the app just falls back to the default Qt icon.
+    print("Warning: app icon not found at %s (using the default)." % path)
+    return QIcon()
 
 # --- Main Application Logic & GUI ---
 class ROVProcessorApp(QWidget):

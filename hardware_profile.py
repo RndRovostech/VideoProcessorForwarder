@@ -14,7 +14,7 @@ import time
 import cv2
 import numpy as np
 
-from utils import (ENCODERS, AUTO_ENCODER_ORDER, DEFAULT_OUTPUT_FPS, encoder_works,
+from utils import (ENCODERS, AUTO_ENCODER_ORDER, encoder_works,
                    set_auto_encoder, output_size, close_process)
 from VideoProcessing import VideoProcessingThread
 

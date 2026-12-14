@@ -1,6 +1,5 @@
 import os
 import sys
-from PyQt5.QtGui import QImage, QPixmap, QIcon
 import shutil
 import cv2
 import threading
@@ -35,9 +34,6 @@ def output_size(width, height, choice):
         return width, height
     return int(round(width * target / height / 2)) * 2, target    # H.264 wants even sizes
 
-APP_ICON = os.path.join("images", "AppIcon.ico")
-APP_ID = "Rovostech.VideoProcessorForwarder"   # see the taskbar note in __main__
-
 def resource_path(relative):
     """Absolute path to a bundled asset, working both from source and frozen.
 
@@ -55,15 +51,6 @@ def get_app_dir():
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
 
-
-def load_app_icon():
-    """Return the application icon, or an empty QIcon if the file is missing."""
-    path = resource_path(APP_ICON)
-    if os.path.exists(path):
-        return QIcon(path)
-    # Not fatal -- the app just falls back to the default Qt icon.
-    print("Warning: app icon not found at %s (using the default)." % path)
-    return QIcon()
 
 def find_gstreamer_path():
     """Locate the absolute path to gst-launch-1.0.exe on Windows."""
