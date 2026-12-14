@@ -3,6 +3,7 @@
 Working record for `CameraProcessForwarder.py` — what changed, what improved, and what is worth doing next.
 
 - [Version history](#version-history)
+- [Changes made — 14 Dec 2026 (lightweight laptop pass)](#changes-made--14-dec-2026-lightweight-laptop-pass)
 - [Changes made — 20 Jul 2026](#changes-made--20-jul-2026)
 - [Measured improvements](#measured-improvements)
 - [Future improvements](#future-improvements)
@@ -22,6 +23,56 @@ Working record for `CameraProcessForwarder.py` — what changed, what improved, 
 **Housekeeping, 20 Jul 2026:** `main3.py` renamed to `CameraProcessForwarder.py`; earlier
 versions moved into `old/`; leftover `ROV_Record_*.mp4` test files deleted. All documentation
 references updated.
+
+---
+
+## Changes made — 14 Dec 2026 (lightweight laptop pass)
+
+Goal: the app was developed on a high-end PC (28 threads, RTX 4070 SUPER) but has to run in
+real time on a much weaker field laptop. Branch `lightweight-laptop`, built on `8e18ac4`.
+
+### Added
+
+| # | Change | Why |
+|---|---|---|
+| 1 | **Automatic hardware detection** (`hardware_profile.py`) at launch and on a *Re-detect* button: test-encodes each hardware encoder, times filters on CPU vs GPU, sets OpenCV threads, and walks a resolution/FPS ladder running a 1.5 s real filters→encoder trial at each step. Shown in a *Hardware Profile* panel. | Picks what the actual computer can sustain instead of the user guessing. |
+| 2 | **Output resolution** (Native / 1080p / 720p / 540p / 480p / 360p), replacing *Resize (1080p)*. Scales down only, except 1080p. Default 720p. | Lets a weak laptop, or a thin tether, drop below 720p. |
+| 3 | **Output FPS** (30 / 25 / 20 / 15 / 10). Frames above the rate are skipped *before* filtering. | Lower rate saves processing, not just bandwidth; a 60 FPS camera is processed at 30. |
+| 4 | **`Auto` encoder detects hardware** (NVENC → QSV → AMF, real test encode), and **AMD AMF** added. | `Auto` meant software encoding; AMD laptops had no hardware option. |
+| 5 | **`Dec:` box wired up**: Auto → `-hwaccel auto`, NVDEC → `cuda`, Intel → `d3d11va`; video files use OpenCV's `VIDEO_ACCELERATION_ANY`. | Was a dead control. |
+| 6 | **Filters can run on the GPU via OpenCL (`cv2.UMat`)**, with a checkbox. One upload, one download per frame. | Frees the CPU. Falls back to CPU automatically. |
+| 7 | **CLAHE on YCrCb luma**; **White Balance** replaced by a LUT-based grayworld (gains every 10 frames, capped 3×). | ~2× cheaper each, both work on the GPU, `opencv-contrib-python` no longer needed. The xphoto version darkened dim scenes (74 → 27 brightness on one test frame). |
+| 8 | `cv2.setNumThreads` limited (retuned by detection); preview drawn as BGR directly. | OpenCV competed with FFmpeg for every core; one colour conversion less per preview. |
+
+### Fixed
+
+| # | Problem | Fix |
+|---|---|---|
+| 9 | **Video files played in slow motion — 0.54×** for the 59.94 FPS test file. Each frame slept `1/fps − work`, but Windows `sleep()` under Python 3.9 rounds up to ~15.6 ms steps, so every 16.7 ms frame took ~30 ms. *Present since July.* | Paced against an absolute timeline; frames skipped with `grab()` if the computer falls behind. Measured **1.00×**, also on one core. Live sources were never affected. |
+| 10 | **Raw recordings played at half speed with a 60 FPS source** — 10 s became a 19.8 s file. Since `4bdaab3` recordings are stamped at a fixed `-r 30`; correct for the processed recording (fed at the paced stream rate) but not for raw frames arriving at the camera's rate. Fix 9 made it visible. | Raw recording stamps frames by arrival time again (`-use_wallclock_as_timestamps`, VFR). Processed recording keeps the fixed rate, now following the FPS setting. Measured 10.0 s for 10 s; processed at 15 FPS 11.8 s for ~12 s. |
+
+### Measured — 14 Dec 2026
+
+Full pipeline (real threads, White Balance + CLAHE on, `UnderwaterVideoPlayback720.mp4`).
+"Weak laptop" = CPU affinity limited to one physical core, OpenCL disabled, software encoder.
+
+| Test | Result |
+|---|---|
+| This PC, detection | 2.7 s → NVENC, GPU filters (2.5 vs 4.2 ms), **720p @ 30** (trial 295 FPS) |
+| This PC, streaming | 59.9 FPS in, **30.0 FPS** sent, 0 drops |
+| Simulated weak laptop, detection | 2.2 s → software encoder, **720p @ 25** (trial 88 FPS; 720p@30 rejected) |
+| Simulated weak laptop, streaming at 720p @ 25 | **25.0 FPS** sent, 0 drops |
+| Simulated live 60 FPS camera (UDP) | 59.9 FPS in, 29.9 FPS sent, 0 drops |
+| GUI end to end | detect → stream → snapshot saved → stop; controls lock while streaming |
+
+**Detection calibration.** Timing filters and encoder separately judged a 1-core machine fit
+for 720p@30, which the full pipeline could not quite hold (29.3 FPS, decoder at its limit). The
+combined trial still omits decoding, the pacer and the preview, so it must exceed the target by
+**3×** — calibrated from full-pipeline runs on the July code base: one core held 25.1 FPS at
+720p@25, 30.0 at 540p@30, 20.0 at 480p@20, 15.0 at 360p@15.
+
+**Not yet measured:** ingest latency with hardware decoding on a live source, and a run on the
+real field laptop (Intel QSV / AMD AMF cannot be tested on this PC).
 
 ---
 
@@ -113,15 +164,11 @@ encode 4.0 ms = **~128 ms total**.
 
 ### High value
 
-**1. GPU filters via `cv2.UMat`.**
-CLAHE is the most expensive stage by far. Wrapping frames in `cv2.UMat` runs resize, CLAHE and
-white balance on the GPU through OpenCL. Biggest remaining CPU saving, and it would give
-people much more headroom for their own algorithms.
+**1. ~~GPU filters via `cv2.UMat`.~~** Done 14 Dec 2026.
 
-**2. Wire up the `Dec:` box, or remove it.**
-It currently does nothing — decoding runs on the CPU inside FFmpeg. Either pass
-`-hwaccel cuda` / `-hwaccel qsv` to `FFmpegFrameReader`, or take the control out. A dead
-control is misleading mid-dive.
+**2. ~~Wire up the `Dec:` box.~~** Done 14 Dec 2026. Still to do: measure ingest latency with
+`-hwaccel` on the live ROV source against the 109 ms baseline (flip test). If worse, default
+to `Software`.
 
 **3. Configurable destination address.**
 Fixed at `127.0.0.1`, so QGC must run on the same machine. Add a host field next to the port.
@@ -138,8 +185,15 @@ FFmpeg can read RTP directly given an SDP file. That would remove a whole proces
 dependency. Risk: needs SPS/PPS in-band, which depends on the camera. Test with the real ROV
 camera before committing.
 
-**6. Selectable output frame rate.**
-`DEFAULT_OUTPUT_FPS` is a constant. A 60 FPS camera is currently sent at 30.
+**6. ~~Selectable output frame rate.~~** Done 14 Dec 2026 (30–10 FPS). A 60 FPS option is
+still missing.
+
+**6b. Adapt automatically during a dive.** Detection runs only at launch or on request. The
+output thread already knows when the source falls below the stream rate; it could step the
+resolution/FPS down by itself (needs an FFmpeg restart, so a brief glitch).
+
+**6c. White Balance in green water.** Grayworld pushes shadows purple when a scene really is
+mostly green or yellow. A lower gain cap (~2×) or partial correction (~70%) would tame it.
 
 **7. Save the settings.**
 Source, ports and filter choices reset every launch. A small JSON config would help.
@@ -163,6 +217,10 @@ Keep this list. These all look like obvious fixes and are not.
 | Blaming MPEG-TS remuxing for ingest delay | Removing the container entirely still left 537 ms. |
 | `-threads 1` / `thread_type slice` on the decoder | No measurable difference. |
 | Short GOP and `muxdelay` for latency | No local effect. Kept anyway for packet-loss recovery, but they were not the fix. |
+| Sleeping a fixed `1/fps − work` per frame to pace file playback | **Slow motion (0.54×)** on Windows / Python 3.9 — sleep rounds up to ~15.6 ms. Pace against an absolute timeline. |
+| A fixed `-r` for the **raw** recording | Half-speed files from a 60 FPS camera. Fixed rates suit only feeds that are already paced. |
+| Expecting OpenCL to speed up 720p filtering on a fast CPU | Slightly **slower** in the full pipeline (6.2 vs 5.4 ms) — the GPU copies cost about what they save. Helps when CPU-bound. |
+| Timing filters and encoder separately to pick settings | Overestimated a 1-core machine (said 720p@30; it held 29.3). Measure them running together. |
 | Inferring source FPS from repeated sends | Unreliable — two unsynchronised 30 Hz clocks beat, making a healthy 30 FPS feed read as 24. Count arrivals instead. |
 
 ---

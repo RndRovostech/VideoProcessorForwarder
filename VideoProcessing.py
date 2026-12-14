@@ -2,6 +2,8 @@ import threading
 import time
 import os
 import cv2
+import numpy as np
+from utils import output_size, DEFAULT_OUTPUT_FPS
 
 PREVIEW_FPS = 10  # GUI preview throttled to this many frames per second
 # --- Thread 2: Dedicated Video Processing Thread ---
@@ -16,16 +18,39 @@ class VideoProcessingThread(threading.Thread):
         self.running = True
         self.snapshot_request = None
 
-        # xphoto lives in opencv-contrib-python; degrade gracefully instead of crashing
-        # the GUI thread when only the base opencv-python wheel is installed.
-        self.wb = None
-        if hasattr(cv2, "xphoto"):
-            self.wb = cv2.xphoto.createGrayworldWB()
-            self.wb.setSaturationThreshold(0.9)
-        else:
-            print("Warning: cv2.xphoto missing (install opencv-contrib-python). "
-                  "White Balance will be skipped.")
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+
+        # White balance gains are measured every WB_UPDATE_EVERY frames and applied as a
+        # lookup table in between -- the colour cast of the water changes slowly.
+        self.wb_lut = None
+        self.wb_counter = 0
+
+        if self.config.get("gpu_filters", True) and cv2.ocl.useOpenCL():
+            print(f"Filters running on GPU via OpenCL: {cv2.ocl.Device.getDefault().name()}")
+        else:
+            print("Filters running on CPU.")
+
+    WB_UPDATE_EVERY = 10
+    WB_MAX_GAIN = 3.0       # stops a nearly absent red channel being amplified into noise
+
+    def fast_white_balance(self, frame):
+        """Grayworld white balance: scale each channel so their averages match.
+
+        Unlike cv2.xphoto's grayworld, which darkens the picture by pulling the strong
+        channels down to the weakest, this keeps the overall brightness. Works on numpy
+        arrays and on cv2.UMat (GPU) alike. The averages come from a 160x90 thumbnail,
+        which is as accurate as the full frame for a global colour cast.
+        """
+        self.wb_counter = (self.wb_counter + 1) % self.WB_UPDATE_EVERY
+        if self.wb_lut is None or self.wb_counter == 0:
+            thumb = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+            means = cv2.mean(thumb)[:3]
+            gray = sum(means) / 3.0
+            ramp = np.arange(256, dtype=np.float32)
+            self.wb_lut = np.dstack([
+                np.clip(ramp * min(gray / max(m, 1.0), self.WB_MAX_GAIN), 0, 255)
+                for m in means]).astype(np.uint8)
+        return cv2.LUT(frame, self.wb_lut)
 
     def request_snapshot(self, target_dir, callback=None, depth=None):
         """Schedule an instant snapshot capture on the very next processed frame with 0ms latency."""
@@ -55,23 +80,39 @@ class VideoProcessingThread(threading.Thread):
           4. This runs on a worker thread. Do not touch Qt widgets from here; use
              self.stats_callback(...) to report numbers to the GUI instead.
           5. Build expensive objects once in __init__, not per frame (see self.clahe).
+          6. Inside this method `f` may be a cv2.UMat (the frame on the GPU). Plain
+             OpenCV calls work on it unchanged, but numpy indexing such as f[:, :, 0]
+             does not -- use cv2.split / cv2.merge, or call f.get() to get numpy back.
         """
-        # 1. Apply enhancements on native camera resolution (2.25x faster than 1080p)
-        if self.config["white_balance"] and self.wb is not None:
-            frame = self.wb.balanceWhite(frame)
+        # Upload once, run every filter on the GPU, download once at the end: the
+        # copies are the expensive part, so never bounce to the CPU between filters.
+        use_gpu = self.config.get("gpu_filters", True) and cv2.ocl.useOpenCL()
+        f = cv2.UMat(frame) if use_gpu else frame
+
+        # Scale first when shrinking, so every later filter works on fewer pixels.
+        # Upscaling (1080p from a smaller camera) is left to the end for the same reason.
+        h, w = frame.shape[:2]
+        size = output_size(w, h, self.config.get("resolution", "Native"))
+        upscale = size[1] > h
+        if size != (w, h) and not upscale:
+            f = cv2.resize(f, size, interpolation=cv2.INTER_AREA)
+
+        if self.config["white_balance"]:
+            f = self.fast_white_balance(f)
 
         if self.config["clahe"]:
-            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-            lab[:, :, 0] = self.clahe.apply(lab[:, :, 0])  # in-place L channel, no split/merge overhead
-            frame = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+            # CLAHE on the luma of YCrCb: visually close to LAB's L, about 2x cheaper
+            y, cr, cb = cv2.split(cv2.cvtColor(f, cv2.COLOR_BGR2YCrCb))
+            y = self.clahe.apply(y)
+            f = cv2.cvtColor(cv2.merge((y, cr, cb)), cv2.COLOR_YCrCb2BGR)
 
-        # 2. Resize to standard 1080p output at the end
-        if self.config["resize"]:
-            frame = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+        if upscale:
+            f = cv2.resize(f, size, interpolation=cv2.INTER_LINEAR)
 
         # --- your own stages go here ---
 
-        return frame
+        # The encoder needs a numpy array, so bring the frame back from the GPU
+        return f.get() if isinstance(f, cv2.UMat) else f
 
     def run(self):
         last_dropped = -1
@@ -79,10 +120,20 @@ class VideoProcessingThread(threading.Thread):
         last_proc_stats = time.time()
         proc_frame_count = 0
         preview_interval = 1.0 / PREVIEW_FPS
+        next_due = 0.0
         while self.running:
             frame = self.input_queue.get(timeout=0.1)
             if frame is None:
                 continue
+
+            # Only process as many frames as will be sent. A 60 FPS camera on a 30 FPS
+            # stream would otherwise have every other frame filtered and then thrown away.
+            # The quarter-period tolerance stops arrival jitter skipping frames at 30-on-30.
+            interval = 1.0 / self.config.get("output_fps", DEFAULT_OUTPUT_FPS)
+            now = time.perf_counter()
+            if now < next_due - interval * 0.25:
+                continue
+            next_due = max(next_due + interval, now - interval)
 
             # Normalize odd source formats to 3-channel BGR before any filter sees them
             if frame.ndim == 2:

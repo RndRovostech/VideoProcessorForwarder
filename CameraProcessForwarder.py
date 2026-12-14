@@ -11,6 +11,7 @@ from utils import *
 from VideoStreamHelper import VideoInputThread, VideoOutputThread
 from VideoProcessing import VideoProcessingThread
 from frame_queue import FrameQueue
+from hardware_profile import detect_hardware, describe_profile
 
 PREVIEW_FPS = 5.0          # GUI preview is throttled so it can never backlog the event loop
 DEFAULT_OUTPUT_FPS = 30
@@ -22,6 +23,7 @@ APP_ID = "Rovostech.VideoProcessorForwarder"   # see the taskbar note in __main_
 class ROVProcessorApp(QWidget):
     stats_updated = pyqtSignal(str, str)
     preview_updated = pyqtSignal(np.ndarray)
+    hardware_detected = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -38,9 +40,11 @@ class ROVProcessorApp(QWidget):
 
 
         self.proc_config = {
-            "resize": True,
+            "resolution": "720p",   # caps output at 720p; never upscales
+            "output_fps": DEFAULT_OUTPUT_FPS,
             "white_balance": False,
             "clahe": False,
+            "gpu_filters": True,
             "record_enabled": False,
             "record_mode": "Processed",
             "source_type": "Video_File"
@@ -52,14 +56,18 @@ class ROVProcessorApp(QWidget):
             "UDP H264": "5000"
         }
 
+        self.hardware_profile = None
+
         self.initUI()
 
         self.stats_updated.connect(self.update_stats_label)
         self.preview_updated.connect(self.update_preview_window)
+        self.hardware_detected.connect(self.apply_hardware_profile)
+        self.start_hardware_detection()
 
     def initUI(self):
         self.setWindowTitle("Rovostech Video Processor Forwarder")
-        self.resize(700, 750)
+        self.resize(720, 900)
         main_layout = QHBoxLayout()
 
         # --- LEFT PANEL ---
@@ -82,7 +90,7 @@ class ROVProcessorApp(QWidget):
         self.decoder_select = QComboBox()
         self.decoder_select.addItems(["Auto", "NVDEC", "Intel", "Software"])
         self.encoder_select = QComboBox()
-        self.encoder_select.addItems(["Auto", "NVENC", "Intel QSV", "Software"])
+        self.encoder_select.addItems(["Auto", "NVENC", "Intel QSV", "AMD AMF", "Software"])
         hw_layout.addWidget(QLabel("Dec:"))
         hw_layout.addWidget(self.decoder_select)
         hw_layout.addWidget(QLabel("Enc:"))
@@ -90,15 +98,35 @@ class ROVProcessorApp(QWidget):
         hw_group.setLayout(hw_layout)
         left_panel.addWidget(hw_group)
 
+        fmt_group = QGroupBox("Output Video")
+        fmt_layout = QHBoxLayout()
+        self.res_select = QComboBox()
+        self.res_select.addItems(list(RESOLUTIONS))
+        self.res_select.setCurrentText(self.proc_config["resolution"])
+        self.res_select.setToolTip("Lower = lighter on the computer and the tether. "
+                                   "Only 1080p ever upscales.")
+        self.fps_select = QComboBox()
+        self.fps_select.addItems([str(f) for f in FPS_CHOICES])
+        self.fps_select.setCurrentText(str(self.proc_config["output_fps"]))
+        fmt_layout.addWidget(QLabel("Resolution:"))
+        fmt_layout.addWidget(self.res_select)
+        fmt_layout.addWidget(QLabel("FPS:"))
+        fmt_layout.addWidget(self.fps_select)
+        fmt_group.setLayout(fmt_layout)
+        left_panel.addWidget(fmt_group)
+
         proc_group = QGroupBox("Processing Filters")
         proc_layout = QVBoxLayout()
-        self.chk_resize = QCheckBox("Resize (1080p)")
-        self.chk_resize.setChecked(True)
         self.chk_wb = QCheckBox("White Balance")
         self.chk_clahe = QCheckBox("CLAHE")
-        proc_layout.addWidget(self.chk_resize)
+        # Copying frames to the GPU and back costs about what it saves at 720p on a fast
+        # CPU; it pays off when the CPU is the bottleneck. Compare Processing Overhead.
+        self.chk_gpu = QCheckBox("Run filters on GPU (OpenCL)")
+        self.chk_gpu.setChecked(cv2.ocl.useOpenCL())
+        self.chk_gpu.setEnabled(cv2.ocl.useOpenCL())
         proc_layout.addWidget(self.chk_wb)
         proc_layout.addWidget(self.chk_clahe)
+        proc_layout.addWidget(self.chk_gpu)
         proc_group.setLayout(proc_layout)
         left_panel.addWidget(proc_group)
 
@@ -120,6 +148,18 @@ class ROVProcessorApp(QWidget):
         out_layout.addWidget(self.dest_port)
         out_group.setLayout(out_layout)
         left_panel.addWidget(out_group)
+
+        profile_group = QGroupBox("Hardware Profile (auto-detected)")
+        profile_layout = QVBoxLayout()
+        self.lbl_hw = QLabel("Not detected yet")
+        self.lbl_hw.setWordWrap(True)
+        self.lbl_hw.setStyleSheet("font-size: 11px;")
+        self.btn_detect = QPushButton("Re-detect && apply best settings")
+        self.btn_detect.clicked.connect(self.start_hardware_detection)
+        profile_layout.addWidget(self.lbl_hw)
+        profile_layout.addWidget(self.btn_detect)
+        profile_group.setLayout(profile_layout)
+        left_panel.addWidget(profile_group)
 
         self.btn_start = QPushButton("Start Processing Pipeline")
         self.btn_start.clicked.connect(self.toggle_pipelines)
@@ -163,7 +203,9 @@ class ROVProcessorApp(QWidget):
 
         self.setLayout(main_layout)
 
-        self.chk_resize.stateChanged.connect(self.sync_config)
+        self.res_select.currentTextChanged.connect(self.sync_config)
+        self.fps_select.currentTextChanged.connect(self.sync_config)
+        self.chk_gpu.stateChanged.connect(self.sync_config)
         self.chk_wb.stateChanged.connect(self.sync_config)
         self.chk_clahe.stateChanged.connect(self.sync_config)
         self.chk_record.stateChanged.connect(self.sync_config)
@@ -176,7 +218,9 @@ class ROVProcessorApp(QWidget):
         self.sync_config()
 
     def sync_config(self):
-        self.proc_config["resize"] = self.chk_resize.isChecked()
+        self.proc_config["resolution"] = self.res_select.currentText()
+        self.proc_config["output_fps"] = int(self.fps_select.currentText())
+        self.proc_config["gpu_filters"] = self.chk_gpu.isChecked()
         self.proc_config["white_balance"] = self.chk_wb.isChecked()
         self.proc_config["clahe"] = self.chk_clahe.isChecked()
         self.proc_config["record_enabled"] = self.chk_record.isChecked()
@@ -231,10 +275,17 @@ class ROVProcessorApp(QWidget):
         target_w = max(int(src_w * scale), 1)
         target_h = max(int(src_h * scale), 1)
 
-        small_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-        rgb_image = np.ascontiguousarray(cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB))
+        small_frame = np.ascontiguousarray(
+            cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR))
 
-        q_img = QImage(rgb_image.data, target_w, target_h, target_w * 3, QImage.Format_RGB888)
+        # Qt >= 5.14 reads BGR directly, saving a full-frame colour conversion
+        if hasattr(QImage, "Format_BGR888"):
+            q_img = QImage(small_frame.data, target_w, target_h, target_w * 3,
+                           QImage.Format_BGR888)
+        else:
+            small_frame = np.ascontiguousarray(cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB))
+            q_img = QImage(small_frame.data, target_w, target_h, target_w * 3,
+                           QImage.Format_RGB888)
         self.preview_label.setPixmap(QPixmap.fromImage(q_img))
 
     def take_snapshot(self):
@@ -279,6 +330,9 @@ class ROVProcessorApp(QWidget):
             self.preview_label.setText("Video Stream Preview")
             self.btn_start.setText("Start Processing Pipeline")
             self.btn_start.setStyleSheet("font-weight: bold; background-color: #2e7d32; color: white; padding: 10px;")
+            self.btn_detect.setEnabled(True)
+            self.res_select.setEnabled(True)
+            self.fps_select.setEnabled(True)
         else:
             try:
                 while self.input_queue.get(0.01) is not None: pass
@@ -322,12 +376,63 @@ class ROVProcessorApp(QWidget):
                 output_queue=self.output_queue,
                 stats_callback=self.handle_thread_stats,
                 record_enabled=record_enabled,
-                record_mode=record_mode
+                record_mode=record_mode,
+                output_fps=self.proc_config["output_fps"]
             )
             self.output_thread.start()
+            # The stream's size and rate are fixed when FFmpeg starts, and thread counts
+            # must not change mid-stream: lock these until the pipeline is stopped.
+            self.btn_detect.setEnabled(False)
+            self.res_select.setEnabled(False)
+            self.fps_select.setEnabled(False)
 
             self.btn_start.setText("Stop Processing Pipeline")
             self.btn_start.setStyleSheet("font-weight: bold; background-color: #c62828; color: white; padding: 10px;")
+
+    def start_hardware_detection(self):
+        """Measure this computer in the background, then apply the best settings.
+
+        Runs off the GUI thread (it takes a few seconds: test encodes plus short
+        pipeline trials) and is only allowed while the pipeline is stopped.
+        """
+        if self.processing_active:
+            return
+        self.btn_start.setEnabled(False)
+        self.btn_detect.setEnabled(False)
+        self.btn_start.setText("Detecting hardware...")
+        self.lbl_hw.setText("Testing encoders and GPU, a few seconds...")
+
+        def work():
+            try:
+                profile = detect_hardware()
+            except Exception as e:
+                print(f"Hardware detection failed: {e}")
+                profile = None
+            self.hardware_detected.emit(profile)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_hardware_profile(self, profile):
+        """Set the controls to the detected best settings. The user can still change any."""
+        self.btn_start.setEnabled(True)
+        self.btn_detect.setEnabled(True)
+        self.btn_start.setText("Start Processing Pipeline")
+        if profile is None:
+            self.lbl_hw.setText("Detection failed -- using safe defaults (see console).")
+            return
+
+        self.hardware_profile = profile
+        self.encoder_select.setCurrentText(profile["encoder"])
+        self.decoder_select.setCurrentText(profile["decoder"])
+        self.chk_gpu.setEnabled(cv2.ocl.useOpenCL())
+        self.chk_gpu.setChecked(profile["gpu_filters"])
+        self.res_select.setCurrentText(profile["resolution"])
+        self.fps_select.setCurrentText(str(profile["output_fps"]))
+        self.sync_config()
+
+        summary = describe_profile(profile)
+        self.lbl_hw.setText(summary)
+        print("Hardware profile applied:\n  " + summary.replace("\n", "\n  "))
 
     def closeEvent(self, event):
         self.stop_pipelines()

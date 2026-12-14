@@ -21,6 +21,9 @@ Helper methods for logging, format conversions, and performance profiling.
 Core engine handling image processing, deep learning model inference, and output annotations.
 4. `VideoStreamHelper`
 Manages video capture via GStreamer and handles direct stream forwarding to FFmpeg.
+5. `hardware_profile`
+Measures the computer at launch and picks the encoder, GPU use, resolution and frame rate it
+can sustain — see [Automatic hardware settings](#automatic-hardware-settings).
 
 ---
 
@@ -58,12 +61,12 @@ x86_64 MSVC packages: <https://gstreamer.freedesktop.org/data/pkg/windows/1.18.6
 python -m venv venv
 venv\Scripts\activate
 
-pip install numpy PyQt5 opencv-python opencv-contrib-python
+pip install numpy PyQt5 opencv-python
 ```
 
-> **Install `opencv-contrib-python`, not just `opencv-python`.** White Balance needs the
-> `cv2.xphoto` module, which the basic package omits. Without it the app still runs — that one
-> checkbox does nothing, and a warning is printed.
+> **Install only one OpenCV package.** `opencv-python` and `opencv-contrib-python` both provide
+> `cv2` and overwrite each other if installed together. The app needs only `opencv-python`;
+> `opencv-contrib-python` also works if you already have it.
 
 ## Step 3 — Run it
 
@@ -77,19 +80,25 @@ Tested on Windows 11, Python 3, OpenCV 4.13, FFmpeg 8.1.
 
 # 2. How to use it
 
-1. **Choose your video source** at the top left. The box below fills in an editable default.
-2. **Choose an encoder** under *Enc:* — `NVENC` for NVIDIA, `Intel QSV` for Intel graphics.
-   `Auto` currently means software encoding.
+1. **Wait a few seconds after launch.** The app measures this computer and sets the best
+   encoder, decoder, GPU use, resolution and frame rate for it — see
+   [Automatic hardware settings](#automatic-hardware-settings). The Start button reads
+   *Detecting hardware...* meanwhile.
+2. **Choose your video source** at the top left. The box below fills in an editable default.
 3. **Tick the filters** you want. These can be changed **while the video is running.**
 4. **Set the destination port** — `5600` is QGroundControl's normal video port.
 5. **Click Start Processing Pipeline.** The button turns red; click again to stop.
+
+Every automatic choice can be overridden by hand before pressing Start.
 
 In QGroundControl: *Application Settings → Video* → **UDP h.264 Video Stream**, same port.
 
 ![The application running](images/AppScreen.png)
 
 *Receiving UDP H.264 on port 5000, resizing to 1080p, forwarding to QGroundControl on 5600.
-Telemetry: 32.2 FPS in, 1.7 ms of filtering per frame, 6.65 Mbps out, no dropped frames.*
+Telemetry: 32.2 FPS in, 1.7 ms of filtering per frame, 6.65 Mbps out, no dropped frames.
+(Earlier screenshot — the window now also has* Output Video *and* Hardware Profile *panels and
+a GPU checkbox.)*
 
 ## Video sources
 
@@ -121,6 +130,53 @@ Click **📸 Capture Snapshot** (or press `Space`) while the stream is running t
 - Filename format: `ROV_Capture_YYYYMMDD_HHMMSS_fff.jpg` (with millisecond precision).
 - Non-blocking: snapshots are written asynchronously in the background so video forwarding and preview stay smooth.
 
+## Output resolution and frame rate
+
+The **Output Video** panel sets what is sent to QGroundControl (and what *Processed*
+recordings contain):
+
+| Setting | Choices | Notes |
+|---|---|---|
+| **Resolution** | Native, 1080p, 720p, 540p, 480p, 360p | Keeps the aspect ratio and only ever scales **down** — a 720p camera set to 720p is sent as is. The exception is **1080p**, which also upscales, for receivers that insist on it. *Native* sends the camera's own size. |
+| **FPS** | 30, 25, 20, 15, 10 | Frames above this rate are skipped *before* filtering, so a lower rate saves processing, not just bandwidth. A 60 FPS camera works: every frame is decoded, every other one is processed. |
+
+Both are locked while streaming (the encoder starts at a fixed size and rate) — stop, change,
+start again.
+
+## Automatic hardware settings
+
+At launch — and whenever you press **Re-detect & apply best settings** — the app measures
+this computer (3–5 seconds) and fills in the controls. The results appear in the
+*Hardware Profile* panel and the console.
+
+| Setting | How it is chosen |
+|---|---|
+| **Encoder** | Each hardware encoder (NVENC, Intel QSV, AMD AMF) gets a real 5-frame test encode; the first that works is used. Software only if none do. |
+| **Decoder** | `Auto` (GPU decoding) when a hardware encoder was found, otherwise `Software`. |
+| **Run filters on GPU** | White Balance + CLAHE are timed on the CPU and on the GPU; the GPU is used only if it is actually faster (or nearly as fast while the CPU also has to encode). |
+| **OpenCV threads** | About a quarter of the CPU's threads (1–4), leaving the rest to FFmpeg. |
+| **Resolution / FPS** | Tries 720p@30, 720p@25, 540p@30, 540p@25, 480p@25, 480p@20, 360p@20, 360p@15, 360p@10 in turn. Each step runs the real filters into the real encoder for 1.5 s and must sustain **3×** the target frame rate (headroom for decoding and the GUI, calibrated against full-pipeline tests). The first step that passes is used. |
+
+The trial assumes White Balance and CLAHE are both on (the heaviest built-in load) and a
+16:9 source. If you add heavy filters of your own, re-detect after adding them — or pick a
+lower resolution or FPS by hand.
+
+## Running on a less powerful computer (laptop)
+
+Detection lowers resolution and frame rate until the computer keeps up. If the video is still
+choppy:
+
+1. **Check the Hardware Profile panel.** If *Encoder* says `Software`, no GPU encoder worked —
+   update the graphics driver and press *Re-detect*. Task Manager → Performance → GPU →
+   *Video Encode* should show activity while streaming.
+2. **Close other programs, then press *Re-detect*** — detection measures the computer as it is.
+3. **Step Resolution or FPS down one notch** by hand.
+4. **Turn off recording**, or make sure the encoder is hardware — each recording is a second
+   encoder running at the same time.
+5. **Try *Dec:* `Software`** if live video seems more delayed with `Auto`.
+6. **If the camera can be set to 30 FPS, do it.** A 60 FPS camera doubles the decoding work,
+   and at most 30 FPS is sent anyway.
+
 ## Reading the telemetry
 
 | Readout | What it tells you | Healthy |
@@ -131,8 +187,11 @@ Click **📸 Capture Snapshot** (or press `Space`) while the stream is running t
 | **Network Bitrate** | Actual data crossing the tether | Depends on your link |
 | **Dropped Frames** | Frames discarded because a stage fell behind | 0, or rising slowly |
 
-**Processing Overhead is the number to watch when writing your own filters.** It is also drawn
-onto the video, so the pilot sees it without looking at the app.
+**Processing Overhead is the number to watch when writing your own filters.**
+
+> **Processing Overhead does not include encoding**, which is usually the bigger cost. The sign
+> that the computer as a whole cannot keep up is this console line:
+> `Note: source delivering ~X FPS, below the N FPS stream rate`.
 
 ## If something goes wrong
 
@@ -142,7 +201,6 @@ onto the video, so the pilot sees it without looking at the app.
 | `'x' is not a valid UDP port` | For UDP H264, type only a port number — not a full address. |
 | `could not open video file` | Wrong path, or a format the app cannot read. |
 | `Error: FFmpeg could not open ...` | Nothing transmitting yet, or the port is in use. |
-| White Balance does nothing | `opencv-contrib-python` missing — check the console warning. |
 | Nothing appears in QGroundControl | QGC not set to *UDP h.264* on the same port. |
 | Video freezes or tears after a glitch | Tether packet loss. A keyframe is sent every second to recover. |
 | Your own filter crashes | The traceback is printed to the console, not the window. |
@@ -186,23 +244,31 @@ ROV camera ──RTP/H.264──▶ udp:5000 ──[GStreamer bridge]──▶ u
 
 ## Stage 2 — Processing data
 
-`VideoProcessingThread` is the stage **you will modify.** It normalises the frame to 3-channel
-BGR, runs `apply_filters()`, measures the cost, draws that number onto the frame, passes it on,
-and updates the preview at most 15 times a second.
+`VideoProcessingThread` is the stage **you will modify.** It skips frames above the output
+rate, normalises the frame to 3-channel BGR, runs `apply_filters()`, measures the cost, passes
+it on, and updates the preview at most 10 times a second.
 
 | Filter | What it does | Why underwater |
 |---|---|---|
-| **Resize** | Scales to 1920×1080 | Standardises output |
-| **White Balance** | Grayworld colour correction | Water absorbs red and yellow — everything looks blue-green |
-| **CLAHE** | Adaptive local contrast | Brings out shapes in murky or dim water |
+| **Scale** | To the chosen output resolution — first when shrinking, last when upscaling to 1080p | Later filters then work on fewer pixels |
+| **White Balance** | Grayworld colour correction (gains measured every 10 frames, applied by lookup table; keeps overall brightness) | Water absorbs red and yellow — everything looks blue-green |
+| **CLAHE** | Adaptive local contrast on brightness (YCrCb luma) | Brings out shapes in murky or dim water |
 
-![What the filters do](images/filterComparison.jpg)
+With **Run filters on GPU** ticked, the frame is copied to the graphics card once, every filter
+runs there through OpenCL, and it is copied back once. Without OpenCL the box is greyed out and
+everything runs on the CPU.
+
+![What the filters do](images/filterComparison_lightweight.jpg)
+
+*Original | earlier filters (xphoto White Balance + LAB CLAHE) | current filters. The earlier
+White Balance darkened dim scenes badly (second row); the current one keeps the brightness.
+In strongly green scenes both push shadows slightly purple — a limit of grayworld.*
 
 ## Stage 3 — Sending data
 
 `VideoOutputThread` pipes frames into FFmpeg, which encodes H.264 and sends it as RTP. **The
-output is paced to a steady 30 FPS** — if your processing is slow the newest frame is *repeated*
-rather than letting the stream fall behind real time.
+output is paced to a steady rate** (the *FPS* setting) — if your processing is slow the newest
+frame is *repeated* rather than letting the stream fall behind real time.
 
 ## How the stages connect
 
@@ -225,21 +291,24 @@ own buffering on top, usually 100–200 ms, outside this app's control.
 ## Apply_filter Function
 
 Find `apply_filters()` in `VideoProcessingThread`
-([CameraProcessForwarder.py](CameraProcessForwarder.py)) and write your OpenCV code there:
+([VideoProcessing.py](VideoProcessing.py)) and write your OpenCV code there:
 
 ```python
 def apply_filters(self, frame):
     # frame is a BGR image: numpy uint8 array, shape (height, width, 3)
+    f = cv2.UMat(frame) if use_gpu else frame      # f lives on the GPU when enabled
 
-    if self.config["resize"]:
-        frame = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+    # ... scaling and the built-in filters ...
 
-    # ... the built-in filters ...
+    # --- your own stages go here ---   (normal OpenCV calls work on f either way)
 
-    # --- your own stages go here ---
-
-    return frame
+    return f.get() if isinstance(f, cv2.UMat) else f
 ```
+
+Inside `apply_filters()`, `f` may be a `cv2.UMat` — the image held on the graphics card.
+Ordinary OpenCV functions accept it unchanged, but **numpy operations do not** (`f[:, :, 0]`,
+`f[mask] = ...`, `np.` functions). Use `cv2.split` / `cv2.merge`, or put numpy code after the
+`.get()`, or in a subclass after `super().apply_filters(frame)`, which always returns numpy.
 
 ## Or subclass, without touching the original
 
@@ -269,7 +338,7 @@ Drop `super().apply_filters(frame)` to replace the built-in filters entirely.
 |---|---|---|
 | 1 | Return **BGR uint8, 3 channels** | Convert back before returning if you work in grey/HSV/LAB, or the encoder rejects the frame |
 | 2 | Keep the frame **size consistent** | Stream geometry locks to the first frame; later changes get rescaled and waste work |
-| 3 | Watch **Processing Overhead** | Under 33 ms holds 30 FPS. Slower is not fatal — you lose frames, not real time |
+| 3 | Watch **Processing Overhead** | Under 33 ms holds 30 FPS (66 ms for 15 FPS). Slower is not fatal — you lose frames, not real time |
 | 4 | **Never touch Qt widgets** from this method | It is a worker thread. Use `self.stats_callback("proc_time", "...")` to send numbers to the GUI |
 | 5 | Build expensive objects **once in `__init__`** | Not per frame. See how `self.clahe` is created |
 
@@ -330,7 +399,7 @@ Output is `dist\CameraProcessForwarder\` — about **243 MB**, mostly OpenCV. Ru
 The same build as a single command:
 
 ```bash
-pyinstaller --noconfirm --console --name CameraProcessForwarder --icon images/AppIcon.ico --add-data "images/AppIcon.ico;images" --hidden-import cv2.xphoto CameraProcessForwarder.py
+pyinstaller --noconfirm --console --name CameraProcessForwarder --icon images/AppIcon.ico --add-data "images/AppIcon.ico;images" CameraProcessForwarder.py
 ```
 
 > **This overwrites `CameraProcessForwarder.spec`.** PyInstaller regenerates the spec from your
@@ -340,7 +409,6 @@ pyinstaller --noconfirm --console --name CameraProcessForwarder --icon images/Ap
 
 | Flag | Reason |
 |---|---|
-| `--hidden-import cv2.xphoto` | Reached via `hasattr(cv2, "xphoto")`, so static analysis misses it. Drop it and the build still succeeds — White Balance just silently does nothing. |
 | `--icon` **and** `--add-data` | `--icon` stamps the .exe for Explorer; `--add-data` ships the file so the Qt window icon works at runtime. Both are needed. |
 | `--console` | Every diagnostic — `[ffmpeg-rtp]`, `[gstreamer]`, filter tracebacks — goes to stdout. A windowed build discards them all. |
 | one-directory (default) | `--onefile` re-extracts OpenCV's DLLs to a temp folder on every launch. Slow, no benefit. |
@@ -368,8 +436,8 @@ downsamples, which is what keeps the 16 px entry legible.
 
 Start it against a video file: source **Video_File**, point it at
 `UnderwaterVideoPlayback720.mp4`, tick **White Balance** and **CLAHE**, start the pipeline. That
-exercises decode, both contrib filters, the encoder and the output path with no camera or network.
-Watch the console for warnings.
+exercises hardware detection, decode, both filters (on the GPU if chosen), the encoder and the
+output path with no camera or network. Check the *Hardware Profile* panel and the console.
 
 ---
 
@@ -412,16 +480,16 @@ These all look like sensible improvements. Each was tried and measured.
 
 # 7. Known limitations
 
-- **The `Dec:` (decoder) box does nothing.** Decoding runs on the CPU inside FFmpeg. `Enc:` works
-  normally.
-- **`Auto` encoder means software encoding.** No hardware detection — choose `NVENC` or
-  `Intel QSV` yourself.
+- **Hardware decoding has not been latency-tested on a live source.** If live video looks more
+  delayed with *Dec:* `Auto`, use `Software`.
 - **Video is only sent to `127.0.0.1`.** Port is configurable, address is not, so QGroundControl
   must run on the same computer.
-- **The outgoing stream is always 30 FPS.** Change `DEFAULT_OUTPUT_FPS` in
-  [CameraProcessForwarder.py](CameraProcessForwarder.py).
-- **Picture size is fixed when streaming starts.** Toggling *Resize* mid-stream is safe, but the
-  size sent to QGC stays as it was at the start.
+- **Resolution and FPS cannot change while streaming** — stop, change, start again. The highest
+  output rate is 30 FPS.
+- **Detection runs only at launch or on request**, not continuously. If the computer slows down
+  mid-dive, step the settings down by hand or stop and press *Re-detect*.
+- **Detection assumes a 16:9 camera and the built-in filters.** Re-detect after adding heavy
+  filters of your own.
 - **One camera at a time.**
 
 ---
@@ -430,12 +498,13 @@ These all look like sensible improvements. Each was tried and measured.
 
 | File | What it is |
 |---|---|
-| [CameraProcessForwarder.py](CameraProcessForwarder.py) | The application |
+| [CameraProcessForwarder.py](CameraProcessForwarder.py) | The application window |
+| [hardware_profile.py](hardware_profile.py) | Automatic hardware detection |
 | [CameraProcessForwarder.spec](CameraProcessForwarder.spec) | PyInstaller build recipe — see [Build](#5-build-a-standalone-executable) |
 | [readme.md](readme.md) | This file |
 | [report.html](report.html) | Printable system guide |
 | [CHANGELOG.md](CHANGELOG.md) | Full change history and planned improvements |
 | `images/AppIcon.svg`, `images/AppIcon.ico` | App icon — regenerate with `images/make_icon.py` |
-| `images/AppScreen.png`, `images/filterComparison.jpg` | Figures used in the docs |
+| `images/AppScreen.png`, `images/filterComparison.jpg`, `images/filterComparison_lightweight.jpg` | Figures used in the docs |
 | `images/Pipeline.svg`, `images/LatencyBudget.svg` | Diagrams, regenerate with `make_diagrams.py` |
 | `old/main.py`, `old/main2.py` | Earlier versions, kept for reference |
