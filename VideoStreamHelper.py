@@ -91,9 +91,11 @@ class FFmpegFrameReader:
 
 # --- Thread 3: Video Transmission ---
 class VideoOutputThread(threading.Thread):
-    def __init__(self, dest_port, encoder, output_queue, stats_callback, record_enabled=False, record_mode="Processed", forward_enabled=True):
+    def __init__(self, dest_port, encoder, output_queue, stats_callback, record_enabled=False,
+                 record_mode="Processed", forward_enabled=True, output_fps=DEFAULT_OUTPUT_FPS):
         super().__init__(daemon=True)
         self.dest_port = dest_port
+        self.output_fps = output_fps
         self.encoder = encoder
         self.output_queue = output_queue
         self.stats_callback = stats_callback
@@ -110,7 +112,7 @@ class VideoOutputThread(threading.Thread):
     def run(self):
         """Emit frames to FFmpeg on a true constant-rate cadence.
 
-        FFmpeg is told the stream is CFR at DEFAULT_OUTPUT_FPS, so it stamps every frame
+        FFmpeg is told the stream is CFR at self.output_fps, so it stamps every frame
         exactly 1/fps apart no matter when it actually arrives. Simply forwarding frames
         as they turn up therefore makes RTP timestamps advance slower than real time
         whenever the pipeline runs below that rate, and the receiver's media clock falls
@@ -126,7 +128,7 @@ class VideoOutputThread(threading.Thread):
             print(f"Error: '{self.dest_port}' is not a valid destination port (expected 1-65535).")
             return
 
-        frame_period = 1.0 / DEFAULT_OUTPUT_FPS
+        frame_period = 1.0 / self.output_fps
         latest = None
         next_send = None
         window_start = None
@@ -187,7 +189,8 @@ class VideoOutputThread(threading.Thread):
             if not self.start_ffmpeg(port, enc_codec, enc_opts, w, h):
                 return False
         if self.record_enabled and self.record_mode == "Processed":
-            self.record_process, self.record_tail, rec_file = start_recorder(w, h, self.encoder, "processed")
+            self.record_process, self.record_tail, rec_file = start_recorder(
+                w, h, self.encoder, "processed", fps=self.output_fps)
             if rec_file:
                 self.stats_callback("rec_status", f"Recording: {os.path.basename(rec_file)}")
         return True
@@ -201,7 +204,8 @@ class VideoOutputThread(threading.Thread):
             self.stats_callback("rec_status", "Recording: Inactive")
         elif enabled and self.record_mode == "Processed" and self.record_process is None and self.frame_size is not None:
             w, h = self.frame_size
-            self.record_process, self.record_tail, rec_file = start_recorder(w, h, self.encoder, "processed")
+            self.record_process, self.record_tail, rec_file = start_recorder(
+                w, h, self.encoder, "processed", fps=self.output_fps)
             if rec_file:
                 self.stats_callback("rec_status", f"Recording: {os.path.basename(rec_file)}")
 
@@ -233,9 +237,9 @@ class VideoOutputThread(threading.Thread):
         ~18% of sends just before a frame arrives. Inferring the rate from repeats reports
         a healthy 30 FPS feed as 24 FPS.
         """
-        if src_fps < DEFAULT_OUTPUT_FPS * 0.9:
+        if src_fps < self.output_fps * 0.9:
             print(f"Note: source delivering ~{src_fps:.1f} FPS, below the "
-                  f"{DEFAULT_OUTPUT_FPS} FPS stream rate; frames are being repeated "
+                  f"{self.output_fps} FPS stream rate; frames are being repeated "
                   f"to hold cadence (stream stays real-time).")
 
     def on_ffmpeg_progress(self, line):
@@ -262,7 +266,7 @@ class VideoOutputThread(threading.Thread):
             "-vcodec", "rawvideo",
             "-pix_fmt", "bgr24",
             "-s", f"{width}x{height}",
-            "-r", str(DEFAULT_OUTPUT_FPS),
+            "-r", str(self.output_fps),
             "-i", "-",
             "-c:v", enc_codec,
             *enc_opts,
@@ -272,7 +276,7 @@ class VideoOutputThread(threading.Thread):
             # One keyframe per second. The default GOP is 250 frames (~8s), so a receiver
             # joining late -- or recovering from tether packet loss -- would sit frozen or
             # garbled for up to 8 seconds waiting on the next IDR.
-            "-g", str(DEFAULT_OUTPUT_FPS),
+            "-g", str(self.output_fps),
             # Don't let the RTP muxer hold packets back (default muxdelay is 0.7s).
             "-muxdelay", "0", "-max_delay", "0",
             # Prepend SPS/PPS extradata to every keyframe so QGroundControl immediately syncs
@@ -352,7 +356,7 @@ class VideoInputThread(threading.Thread):
         super().__init__(daemon=True)
         self.source_type = source_type
         self.source_path = source_path
-        self.decoder = decoder  # TODO: not wired yet -- see "Known limitations" in readme.md
+        self.decoder = decoder
         self.input_queue = input_queue
         self.stats_callback = stats_callback
         self.encoder = encoder
@@ -384,7 +388,12 @@ class VideoInputThread(threading.Thread):
         cv2.VideoCapture buffers ~0.6s on them -- see FFmpegFrameReader.
         """
         if self.source_type == "Video_File":
-            cap = cv2.VideoCapture(self.source_path)
+            if self.decoder == "Software":
+                cap = cv2.VideoCapture(self.source_path)
+            else:
+                cap = cv2.VideoCapture(self.source_path, cv2.CAP_FFMPEG,
+                                       [cv2.CAP_PROP_HW_ACCELERATION,
+                                        cv2.VIDEO_ACCELERATION_ANY])
             if not cap.isOpened():
                 print(f"Error: could not open video file '{self.source_path}'.")
                 return None
@@ -399,7 +408,7 @@ class VideoInputThread(threading.Thread):
             print(f"Configuring RTSP source... to {self.source_path}")
             url = self.source_path
 
-        self.reader = FFmpegFrameReader(url)
+        self.reader = FFmpegFrameReader(url, HWACCEL.get(self.decoder, []))
         if not self.reader.open():
             self.reader = None
             return None
@@ -472,14 +481,19 @@ class VideoInputThread(threading.Thread):
         last_time = time.time()
         frame_count = 0
         read_failures = 0
+        # File playback clock: frame n is due at clock_start + n * time_per_frame.
+        clock_start = time.perf_counter()
+        frame_index = 0
 
         while self.running:
-            loop_start = time.perf_counter()
+            if cap is not None:
+                frame_index = self.pace_file(cap, clock_start, frame_index, time_per_frame)
             frame = self.read_frame(cap)
 
             if frame is None:
                 if cap is not None:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)     # loop the file
+                    clock_start, frame_index = time.perf_counter(), 0
                     continue
                 read_failures += 1
                 if read_failures % 500 == 0:
@@ -487,6 +501,7 @@ class VideoInputThread(threading.Thread):
                 time.sleep(0.01)
                 continue
             read_failures = 0
+            frame_index += 1
 
             if self.record_raw:
                 self.write_raw(frame)
@@ -500,10 +515,29 @@ class VideoInputThread(threading.Thread):
                 frame_count = 0
                 last_time = now
 
-            if cap is not None:
-                sleep_needed = time_per_frame - (time.perf_counter() - loop_start)
-                if sleep_needed > 0:
-                    time.sleep(sleep_needed)
+
+    @staticmethod
+    def pace_file(cap, clock_start, frame_index, time_per_frame):
+        """Hold file playback to real time. Returns the updated frame index.
+
+        Files have no natural clock (live sources arrive at their own pace). Sleeping a
+        fixed interval per frame played a 59.94 FPS file at 0.55x -- slow motion --
+        because Windows' sleep() under Python < 3.11 rounds up to ~15.6 ms steps, so
+        every 16.7 ms frame took ~30 ms. Pacing against an absolute timeline instead
+        makes an oversleep self-correcting (the next frame is simply read at once), and
+        when the computer genuinely cannot keep up, whole frames are skipped with grab()
+        -- no colour conversion -- so the video stays real time rather than slowing down.
+        """
+        due = clock_start + frame_index * time_per_frame
+        now = time.perf_counter()
+        if now < due:
+            time.sleep(due - now)
+            return frame_index
+        for _ in range(int((now - due) / time_per_frame)):
+            if not cap.grab():
+                break                   # end of file: the next read loops it
+            frame_index += 1
+        return frame_index
 
     def set_recording(self, enabled):
         self.record_raw = enabled
@@ -517,7 +551,7 @@ class VideoInputThread(threading.Thread):
         if self.record_process is None:
             h, w = frame.shape[:2]
             self.record_process, self.record_tail, rec_file = start_recorder(
-                w, h, self.encoder, "raw")
+                w, h, self.encoder, "raw", fps=None)   # arrives at the camera's rate
             if self.record_process is None:
                 self.record_raw = False
                 self.stats_callback("rec_status", "Recording: Failed to start")

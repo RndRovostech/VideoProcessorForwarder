@@ -12,6 +12,29 @@ import base64
 
 DEFAULT_OUTPUT_FPS = 30
 
+# OpenCV otherwise splits every call across all cores and competes with the FFmpeg
+# encoder/decoder processes for them; on a 4-core laptop that starves the encoder.
+# Hardware detection (hardware_profile.py) retunes this for the actual machine.
+OPENCV_THREADS = 2
+cv2.setNumThreads(OPENCV_THREADS)
+
+# OpenCL lets the filters run on any GPU (Intel/AMD integrated included) through cv2.UMat.
+# Without a usable OpenCL driver the same code transparently runs on the CPU.
+cv2.ocl.setUseOpenCL(True)
+
+# Output resolution choices: target height. Only "1080p" may upscale (it standardises the
+# output); every other choice only ever scales down.
+RESOLUTIONS = {"Native": None, "1080p": 1080, "720p": 720, "540p": 540, "480p": 480, "360p": 360}
+FPS_CHOICES = [30, 25, 20, 15, 10]
+
+
+def output_size(width, height, choice):
+    """(w, h) to send for a source of width x height under a RESOLUTIONS choice."""
+    target = RESOLUTIONS.get(choice)
+    if target is None or target == height or (target > height and choice != "1080p"):
+        return width, height
+    return int(round(width * target / height / 2)) * 2, target    # H.264 wants even sizes
+
 APP_ICON = os.path.join("images", "AppIcon.ico")
 APP_ID = "Rovostech.VideoProcessorForwarder"   # see the taskbar note in __main__
 
@@ -90,26 +113,81 @@ def fit_to(frame, size):
         return frame
     return cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
 
-def resolve_encoder(name):
-    """Map the UI encoder choice onto an FFmpeg codec plus low-latency, RTP-friendly options."""
-    if name == "NVENC":
-        return "h264_nvenc", [
-            "-b:v", "6000k", "-maxrate", "8000k", "-bufsize", "3000k",
-            "-preset", "p1", "-tune", "ull",
-            "-forced-idr", "1", "-zerolatency", "1", "-no-scenecut", "1"
-        ]
-    if name == "Intel QSV":
-        return "h264_qsv", [
-            "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "3000k",
-            "-preset", "veryfast", "-async_depth", "1"
-        ]
-    return "libx264", [
+ENCODERS = {
+    "NVENC": ("h264_nvenc", [
+        "-b:v", "6000k", "-maxrate", "8000k", "-bufsize", "3000k",
+        "-preset", "p1", "-tune", "ull",
+        "-forced-idr", "1", "-zerolatency", "1", "-no-scenecut", "1"
+    ]),
+    "Intel QSV": ("h264_qsv", [
+        "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "3000k",
+        "-preset", "veryfast", "-async_depth", "1"
+    ]),
+    "AMD AMF": ("h264_amf", [
+        "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "3000k",
+        "-usage", "ultralowlatency", "-quality", "speed"
+    ]),
+    "Software": ("libx264", [
         "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "3000k",
         "-preset", "ultrafast", "-tune", "zerolatency",
         "-x264-params", "repeat-headers=1",
         "-forced-idr", "1",
         "-slice-max-size", "1200"
-    ]
+    ]),
+}
+AUTO_ENCODER_ORDER = ["NVENC", "Intel QSV", "AMD AMF"]
+
+# Decoder choice -> FFmpeg input options. D3D11VA covers Intel and AMD GPUs on Windows.
+HWACCEL = {
+    "Auto":     ["-hwaccel", "auto"],
+    "NVDEC":    ["-hwaccel", "cuda"],
+    "Intel":    ["-hwaccel", "d3d11va"],
+    "Software": [],
+}
+
+_auto_encoder = None
+_auto_encoder_lock = threading.Lock()
+
+
+def encoder_works(codec, opts):
+    """Run a tiny test encode.
+
+    `ffmpeg -encoders` lists every hardware encoder FFmpeg was built with, whether or not
+    the GPU is actually present, so the only reliable check is to try one.
+    """
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error",
+           "-f", "lavfi", "-i", "color=black:s=256x256:r=30", "-frames:v", "5",
+           "-pix_fmt", "yuv420p", "-c:v", codec, *opts, "-f", "null", "-"]
+    try:
+        return subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def set_auto_encoder(name):
+    """Record the encoder that "Auto" stands for (hardware detection calls this)."""
+    global _auto_encoder
+    with _auto_encoder_lock:
+        _auto_encoder = name
+
+
+def resolve_encoder(name):
+    """Map the UI encoder choice onto an FFmpeg codec plus low-latency, RTP-friendly options.
+
+    "Auto" probes the hardware encoders once per session and falls back to libx264.
+    """
+    global _auto_encoder
+    if name == "Auto":
+        with _auto_encoder_lock:    # stream and recorder threads may ask at the same time
+            if _auto_encoder is None:
+                _auto_encoder = next((n for n in AUTO_ENCODER_ORDER
+                                      if encoder_works(*ENCODERS[n])), "Software")
+                print(f"Auto encoder selected: {_auto_encoder}")
+        name = _auto_encoder
+    return ENCODERS.get(name, ENCODERS["Software"])
 
 def drain_pipe(pipe, keep=25, on_line=None):
     """Continuously consume a subprocess pipe so the OS buffer can never fill and deadlock.
@@ -152,7 +230,13 @@ def report_child_failure(label, process, tail):
 
 
 def start_recorder(width, height, encoder, suffix, fps=DEFAULT_OUTPUT_FPS):
-    """Spawn an FFmpeg process that archives raw BGR frames to a local MP4."""
+    """Spawn an FFmpeg process that archives raw BGR frames to a local MP4.
+
+    fps: the rate frames will be written at, for streams fed at a steady paced rate (the
+    processed recording). Pass None for a feed that arrives at the camera's own rate (the
+    raw recording): frames are then stamped by arrival time and muxed VFR. A fixed rate
+    there made 10 s of a 60 FPS camera into a 19.8 s, half-speed file.
+    """
     enc_codec, enc_opts = resolve_encoder(encoder)
     video_dir = os.path.join(get_app_dir(), "videos")
     os.makedirs(video_dir, exist_ok=True)
@@ -161,9 +245,10 @@ def start_recorder(width, height, encoder, suffix, fps=DEFAULT_OUTPUT_FPS):
         "ffmpeg", "-y",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
         "-s", f"{width}x{height}",
-        "-r", str(fps),
+        *(["-r", str(fps)] if fps else ["-use_wallclock_as_timestamps", "1"]),
         "-i", "-",
         "-c:v", enc_codec, *enc_opts,
+        *([] if fps else ["-fps_mode", "vfr"]),
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         rec_file
@@ -174,7 +259,8 @@ def start_recorder(width, height, encoder, suffix, fps=DEFAULT_OUTPUT_FPS):
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         )
-        print(f"Recording {suffix} stream to {rec_file} ({width}x{height} @ {fps}fps)")
+        rate = f"{fps}fps" if fps else "source rate"
+        print(f"Recording {suffix} stream to {rec_file} ({width}x{height} @ {rate})")
         return process, drain_pipe(process.stderr), rec_file
     except Exception as e:
         print(f"Failed to start FFmpeg record ({suffix}): {e}")
